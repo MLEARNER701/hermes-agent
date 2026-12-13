@@ -21,6 +21,7 @@ from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from tools.session_search_tool import (
+    _DISCOVER_SCAN_LIMIT,
     _format_timestamp,
     _is_compacted_message,
     _resolve_to_parent,
@@ -900,6 +901,34 @@ class TestCronDemotion:
         assert result["success"] is True
         assert result["count"] == 1
         assert result["results"][0]["source"] == "cron"
+
+    @staticmethod
+    def _seed_full_window_of_cron(db):
+        """#156637: two interactive sessions, then a whole discovery scan window of newer cron rows that also
+        rank higher (shorter text), so the rows the scan keeps are all cron."""
+        for sid in ("s_user_a", "s_user_b"):
+            seed_session(db, sid, "telegram")
+            seed_messages(db, sid, {"role": "assistant", "content": f"letter revision draft-{sid[-1]}.md", "timestamp": 100})
+        seed_session(db, "cron_nightly", "cron")
+        seed_messages(db, "cron_nightly", *({"role": "assistant", "content": "letter revision automation",
+                                             "timestamp": 1000 + i} for i in range(_DISCOVER_SCAN_LIMIT)))
+
+    @pytest.mark.parametrize("sort", ["newest", None])
+    # No row holds "notebook": the second query is answered by the store's any-term retry.
+    @pytest.mark.parametrize("query", ["letter revision", "letter revision notebook"])
+    def test_interactive_sessions_survive_a_full_scan_window_of_cron(self, db, persistence, query, sort):
+        self._seed_full_window_of_cron(db)
+        result = json.loads(session_search(query=query, sort=sort, limit=5, db=db, persistence=persistence))
+        assert [hit["source"] for hit in result["results"]] == ["telegram", "telegram", "cron"], result["results"]
+
+    @pytest.mark.parametrize("sort", ["newest", None])
+    def test_cron_flood_does_not_lift_sessions_missing_a_term(self, db, persistence, sort):
+        """Only cron rows hold every term, so only cron answers: the interactive rows that match some of the
+        terms are retry hits the store never runs while an exact match exists."""
+        self._seed_full_window_of_cron(db)
+        result = json.loads(session_search(query="letter revision automation", sort=sort, limit=5, db=db,
+                                           persistence=persistence))
+        assert [hit["session_id"] for hit in result["results"]] == ["cron_nightly"], result["results"]
 
 
 # =========================================================================
