@@ -115,6 +115,10 @@ def test_a_miss_retries_substrings_then_any_word(backend, scope_a):
     assert ids(backend, scope_a, "sarah AND weekly") == [lex[12]]
     assert ids(backend, scope_a, "zebrafish OR weekly") == []
     assert ids(backend, scope_a, "sarah zebrafish NOT weekly") == []
+    # CONTRACT: retry_on_miss=False skips both retries; a query that matches as written is unchanged.
+    for query in ("cat", "youer", "sarah standup weekly"):
+        assert ids(backend, scope_a, query, retry_on_miss=False) == [], query
+    assert set(ids(backend, scope_a, "quick fox", retry_on_miss=False)) == set(ids(backend, scope_a, "quick fox"))
 
 
 # ── search_messages: the tool role and CJK routes ─────────────────────────────

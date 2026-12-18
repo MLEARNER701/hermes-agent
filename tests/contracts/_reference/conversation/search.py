@@ -548,7 +548,7 @@ class InMemorySessionSearch:
                         limit: int = 20, offset: int = 0, sort: SearchSort = SearchSort.RELEVANCE, include_inactive: bool = False,
                         fields: Optional[Collection[str]] = None, after_ts: Optional[int] = None,
                         before_ts: Optional[int] = None, session_ids: Optional[Sequence[str]] = None,
-                        compacted_in_session: Optional[str] = None) -> tuple[SearchHit, ...]:
+                        compacted_in_session: Optional[str] = None, retry_on_miss: bool = True) -> tuple[SearchHit, ...]:
         scope = self._backend.scope
         projection = _search_fields(fields)
         if not query or not query.strip():
@@ -573,9 +573,9 @@ class InMemorySessionSearch:
                 found = _word_route(pool, parse_query(text), sort, limit, offset)
             except QuerySyntaxError:
                 return ()
-            if not found:
+            if not found and retry_on_miss:
                 found = _substring_retry(pool, text, sort, limit, offset)
-            relaxed = _or_relaxed(text) if not found else None
+            relaxed = _or_relaxed(text) if not found and retry_on_miss else None
             if relaxed is not None:
                 try:
                     found = _word_route(pool, parse_query(relaxed), sort, limit, offset)

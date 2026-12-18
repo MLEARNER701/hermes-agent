@@ -16,10 +16,11 @@ import logging
 import re
 import time
 from contextlib import ExitStack
+from functools import partial
 from itertools import islice, zip_longest
 from pathlib import Path
 from datetime import datetime, timezone, UTC
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 from agent.message_metadata import DATA_USE
 from agent.redact import redact_derived_text
@@ -61,7 +62,7 @@ _TOOL_ARGS_PREVIEW, _ANCHOR_TOOL_ARGS_MAX = 200, 2000
 _RESUME_HINT = ("To resume one: `hermes --resume <session_id>`; it opens the latest continuation, "
                 "so any session_id from its lineage works.")
 # FTS rows scanned before dedup-by-lineage — well above the distinct sessions a query
-# returns, so interactive matches buried under cron hits survive the demotion pass.
+# returns. Cron rows are ordered below interactive ones before this cut (_demoted_last).
 _DISCOVER_SCAN_LIMIT = 300
 # exclude_session_ids: ids already inspected this task; capped so a runaway list can't fan out lineage walks.
 _EXCLUDE_SESSION_IDS_CAP = 20
@@ -545,24 +546,51 @@ def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: 
 
 
 def _search_rows(persistence, query: str, role_filter: Optional[list[str]], scan_limit: int, sort: Optional[str],
-                 after_ts: Optional[int], before_ts: Optional[int], **narrow) -> list[SearchHit]:
+                 after_ts: Optional[int], before_ts: Optional[int], demote: tuple[str, ...] = (),
+                 **narrow) -> list[SearchHit]:
     """The search every query shape runs: ``role_filter`` (default user/assistant), the discovery projection.
 
     A tool role sends a search down the stored-row substring route, which can't read structured content (an image
     turn's caption), so conversation roles search the word index separately. A date sort merges the two legs by
-    timestamp; relevance (no score shared across the two routes) interleaves them."""
+    timestamp; relevance (no score shared across the two routes) interleaves them. Rows of ``demote`` sources follow
+    the others, in each leg and in the merge, before ``scan_limit`` cuts them (``_demoted_last``)."""
     roles = role_filter or ["user", "assistant"]
     groups = [g for g in ([r for r in roles if r != "tool"], [r for r in roles if r == "tool"]) if g]
     order = SearchSort(sort) if sort else SearchSort.RELEVANCE
-    legs = [persistence.search.search_messages(
-        query=query, role_filter=group, limit=scan_limit, offset=0, sort=order, fields=_DISCOVER_SEARCH_FIELDS,
-        after_ts=after_ts, before_ts=before_ts, **narrow) for group in groups]
+
+    def search(group: list[str], **overrides) -> tuple[SearchHit, ...]:
+        return persistence.search.search_messages(**{
+            "query": query, "role_filter": group, "limit": scan_limit, "offset": 0, "sort": order,
+            "fields": _DISCOVER_SEARCH_FIELDS, "after_ts": after_ts, "before_ts": before_ts, **narrow, **overrides})
+    excluded = narrow.get("exclude_sources") or ()
+    legs = [_demoted_last(partial(search, group), demote, excluded, scan_limit) if demote else search(group)
+            for group in groups]
     if order is SearchSort.RELEVANCE:
         merged = (hit for pair in zip_longest(*legs) for hit in pair if hit is not None)
     else:
         merged = heapq.merge(*legs, key=lambda hit: (hit.timestamp or 0.0, hit.message_id),
                              reverse=order is SearchSort.NEWEST)
+    if demote:  # stable: each class keeps the merged order
+        merged = sorted(merged, key=lambda hit: hit.source in demote)
     return list(islice(merged, scan_limit))
+
+
+def _demoted_last(search: Callable[..., Sequence[SearchHit]], demote: tuple[str, ...], excluded: Sequence[str],
+                  scan_limit: int) -> list[SearchHit]:
+    """One search leg whose window keeps the non-``demote`` rows that ``scan_limit`` would cut (#156637).
+
+    A full window that holds demoted rows may have cut the others (300 newer cron rows hid every interactive
+    session), so they are read apart and lead. The store retries a read that finds nothing (substring, then any
+    word), so read alone they could come back as retry hits and outrank cron rows that matched every term: they
+    are read without the retries, and with them only when the window itself came from the retries."""
+    rows = list(search())
+    if len(rows) < scan_limit or not any(hit.source in demote for hit in rows):
+        return rows
+    others_only = [*excluded, *demote]
+    others = list(search(exclude_sources=others_only, retry_on_miss=False))
+    if not others and not search(limit=1, retry_on_miss=False):  # nothing matched every term
+        others = list(search(exclude_sources=others_only))
+    return [*others, *(hit for hit in rows if hit.source in demote)][:scan_limit]
 
 
 def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: int, sort: Optional[str],
@@ -582,16 +610,14 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
         title_started = _coerce_started_ts(title_meta.started_at if title_meta else None)
         if {title_sid, title_root} & excluded_roots or not _in_time_window(title_started, after_ts, before_ts):
             title_result = None
+    # Cron rows go below interactive ones BEFORE dedup (#19434), and before the scan window is cut (#156637),
+    # so a high-volume cron corpus can't starve the user's own sessions out of the top `limit`.
     raw_results, err = _loud(lambda: _search_rows(
         persistence, query, role_filter, _DISCOVER_SCAN_LIMIT, sort, after_ts, before_ts,
-        exclude_sources=list(_HIDDEN_SESSION_SOURCES)), "FTS5 search failed: %s", "Search failed")
+        demote=_DEMOTED_SESSION_SOURCES, exclude_sources=list(_HIDDEN_SESSION_SOURCES)),
+        "FTS5 search failed: %s", "Search failed")
     if err:
         return err
-    # Demote cron rows below interactive ones BEFORE dedup so a high-volume cron corpus
-    # can't starve the user's own sessions out of the top `limit`; stable sort keeps BM25
-    # order within each class.
-    raw_results = sorted(raw_results, key=lambda r: (r.source or "") in _DEMOTED_SESSION_SOURCES)
-    # See #19434.
     if not raw_results and not title_result:
         return _discover_payload(persistence, query, detail, [], message=(
             "No matching sessions found. FTS5 ANDs all terms by default — "

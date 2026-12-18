@@ -15,6 +15,7 @@ reorders existing hits, and respects explicit boolean operators.
 
 import pytest
 
+from persistence.sqlite._schema import _mark_fts_detached
 from persistence.sqlite.conversation._store import search
 from persistence.sqlite.conversation._store.messages import append_message
 from persistence.sqlite.conversation._store.search import search_messages
@@ -87,3 +88,15 @@ def test_relaxation_does_not_fire_for_exact_semantics_or_absent_terms(holder, mo
     monkeypatch.setattr(search, "_or_relaxed_query", lambda q: calls.append(q))
     assert search_messages(holder, "站会 周五") == []
     assert calls == []
+
+
+def test_retry_on_miss_false_keeps_a_miss_empty_on_the_index_and_the_stored_row_route(holder):
+    """A caller reading one query in parts asks for no retry: the paraphrase stays a miss on the
+    index and on the stored-row route a detached index answers from; an exact hit is unchanged."""
+    paraphrase = "when does Sarah like her standup scheduled"
+    for detached in (False, True):
+        if detached:
+            _mark_fts_detached(holder)
+        assert search_messages(holder, paraphrase), detached
+        assert search_messages(holder, paraphrase, retry_on_miss=False) == [], detached
+        assert search_messages(holder, "standup Thursday", retry_on_miss=False), detached
